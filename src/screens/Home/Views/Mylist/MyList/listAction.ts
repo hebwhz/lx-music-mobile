@@ -5,6 +5,7 @@ import { log } from '@/utils/log'
 import { filterFileName, filterMusicList, formatPlayTime2, toNewMusicInfo } from '@/utils'
 import { handleImportListPart } from '@/screens/Home/Views/Setting/settings/Backup/actions'
 import { readMetadata, scanAudioFiles, type MusicMetadataFull } from '@/utils/localMediaMetadata'
+import { getAudioFileExt, type AudioFileExt } from '@/utils/audioFile'
 import settingState from '@/store/setting/state'
 import BackgroundTimer from 'react-native-background-timer'
 import { type FileType } from '@/utils/fs'
@@ -93,22 +94,28 @@ export const handleSync = (listInfo: LX.List.UserListInfo) => {
   })
 }
 
-export const buildLocalMusicInfoByFilePath = (file: FileType): LX.Music.MusicInfoLocal => {
-  const index = file.name.lastIndexOf('.')
+const buildLocalMusicInfoByFileName = (filePath: string, fileName: string, ext?: string): LX.Music.MusicInfoLocal => {
+  const index = fileName.lastIndexOf('.')
   return {
-    id: file.path,
-    name: file.name.substring(0, index),
+    id: filePath,
+    name: index > 0 ? fileName.substring(0, index) : fileName,
     singer: '',
     source: 'local',
     interval: null,
     meta: {
       albumName: '',
-      filePath: file.path,
-      songId: file.path,
+      filePath,
+      songId: filePath,
       picUrl: '',
-      ext: file.name.substring(index + 1),
+      ext: ext ?? (index > 0 ? fileName.substring(index + 1).toLowerCase() : ''),
     },
   }
+}
+export const buildLocalMusicInfoByFilePath = (file: FileType): LX.Music.MusicInfoLocal => {
+  return buildLocalMusicInfoByFileName(file.path, file.name)
+}
+const buildLocalMusicInfoByPath = (filePath: string, ext: string): LX.Music.MusicInfoLocal => {
+  return buildLocalMusicInfoByFileName(filePath, filePath.substring(filePath.lastIndexOf('/') + 1), ext)
 }
 export const buildLocalMusicInfo = (filePath: string, metadata: MusicMetadataFull): LX.Music.MusicInfoLocal => {
   return {
@@ -126,6 +133,29 @@ export const buildLocalMusicInfo = (filePath: string, metadata: MusicMetadataFul
     },
   }
 }
+interface ParsedMusicFile {
+  path: string
+  info: MusicMetadataFull | null
+  /**
+   * 元数据解析失败时通过文件头识别到的真实格式，用于兜底添加
+   */
+  ext: AudioFileExt | null
+}
+
+const parseLocalMusicFile = async(path: string): Promise<ParsedMusicFile> => {
+  try {
+    const info = await readMetadata(path)
+    if (info) return { path, info, ext: null }
+  } catch (err: any) {
+    log.warn('Read metadata error:', path, err?.message ?? err)
+  }
+  // 元数据解析失败时，若文件头能识别为音频文件则按文件名兜底添加
+  // 例如下载源返回的格式与扩展名不一致（mp3 扩展名实际为 m4a）时会解析失败
+  const ext = await getAudioFileExt(path)
+  if (ext) log.warn(`Parse metadata failed, use file name instead: ${path}`)
+  return { path, info: null, ext }
+}
+
 const createLocalMusicInfos = async(filePaths: string[], errorPath: string[]): Promise<LX.Music.MusicInfoLocal[]> => {
   const list: LX.Music.MusicInfoLocal[] = []
   filePaths = [...filePaths]
@@ -138,13 +168,17 @@ const createLocalMusicInfos = async(filePaths: string[], errorPath: string[]): P
       filePaths.shift(),
     ].filter(Boolean) as string[]
 
-    await Promise.all(tasks.map(async path => readMetadata(path).then(info => ([path, info] as const)))).then((res) => {
-      for (const [path, info] of res) {
-        if (!info) {
-          errorPath.push(path)
+    await Promise.all(tasks.map(parseLocalMusicFile)).then((res) => {
+      for (const { path, info, ext } of res) {
+        if (info) {
+          list.push(buildLocalMusicInfo(path, info))
           continue
         }
-        list.push(buildLocalMusicInfo(path, info))
+        if (ext) {
+          list.push(buildLocalMusicInfoByPath(path, ext))
+          continue
+        }
+        errorPath.push(path)
       }
     })
   }
@@ -218,7 +252,9 @@ export const handleUpdateDownloadList = async(listInfo: LX.List.MyDownloadMusicL
     }
 
     const existingSongs = await getListMusics(listInfo.id)
-    const existingPaths = new Set(existingSongs.map(s => s.meta.filePath))
+    const existingPaths = new Set(existingSongs
+      .map(s => ('filePath' in s.meta ? s.meta.filePath : null))
+      .filter((path): path is string => !!path))
     const newFiles = files.filter(f => !existingPaths.has(f.path))
 
     if (!newFiles.length) {

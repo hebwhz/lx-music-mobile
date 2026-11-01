@@ -13,6 +13,41 @@ const getIntv = (musicInfo: LX.Music.MusicInfo) => {
   return intv
 }
 
+const NUM_RXP = /^\d+$/
+const NUM_SPLIT_RXP = /(\d+)/
+
+/**
+ * 字符串自然排序，把连续的数字合并成一个整体比较
+ * 例如 "第89集" 会排在 "第109集" 前边
+ * @param a 字符串 a
+ * @param b 字符串 b
+ * @param localeId 非数字部分使用的排序语言
+ */
+export const compareStringNatural = (a: string, b: string, localeId: string): number => {
+  if (a === b) return 0
+  const chunksA = a.split(NUM_SPLIT_RXP)
+  const chunksB = b.split(NUM_SPLIT_RXP)
+  const len = Math.min(chunksA.length, chunksB.length)
+  for (let i = 0; i < len; i++) {
+    const chunkA = chunksA[i]
+    const chunkB = chunksB[i]
+    if (chunkA === chunkB) continue
+
+    const isNumA = NUM_RXP.test(chunkA)
+    const isNumB = NUM_RXP.test(chunkB)
+    if (isNumA && isNumB) {
+      const numA = parseInt(chunkA)
+      const numB = parseInt(chunkB)
+      // 数值相同时（如 "01" 与 "1"）视为相等，保持原有相对顺序
+      if (numA !== numB) return numA < numB ? -1 : 1
+      continue
+    }
+    return chunkA.localeCompare(chunkB, localeId)
+  }
+  const diff = chunksA.length - chunksB.length
+  return diff == 0 ? 0 : diff > 0 ? 1 : -1
+}
+
 /**
  * 排序歌曲
  * @param list 歌曲列表
@@ -38,6 +73,12 @@ export const sortListMusicInfo = (list: LX.Music.MusicInfo[], sortType: 'up' | '
       } else {
         switch (fieldName) {
           case 'name':
+            list.sort((a, b) => {
+              if (a.name == null) {
+                return b.name == null ? 0 : -1
+              } else return b.name == null ? 1 : compareStringNatural(a.name, b.name, localeId)
+            })
+            break
           case 'singer':
           case 'source':
             list.sort((a, b) => {
@@ -66,6 +107,12 @@ export const sortListMusicInfo = (list: LX.Music.MusicInfo[], sortType: 'up' | '
       } else {
         switch (fieldName) {
           case 'name':
+            list.sort((a, b) => {
+              if (a.name == null) {
+                return b.name == null ? 0 : 1
+              } else return b.name == null ? -1 : compareStringNatural(b.name, a.name, localeId)
+            })
+            break
           case 'singer':
           case 'source':
             list.sort((a, b) => {

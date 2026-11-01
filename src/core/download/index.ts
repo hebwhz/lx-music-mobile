@@ -5,7 +5,8 @@ import { generateFileName } from './filename'
 import { getSaveDirectory, ensureDirectory } from './directory'
 import { enqueueDownload, saveLyricFile, saveCoverFile, stopDownload } from './engine'
 import { getMusicUrl as getOnlineMusicUrl, getLyricInfo as fetchOnlineLyricInfo, getPicUrl as getOnlinePicUrl } from '@/core/music/online'
-import { unlink } from '@/utils/fs'
+import { existsFile, moveFile, unlink } from '@/utils/fs'
+import { getAudioFileExt } from '@/utils/audioFile'
 import { toast } from '@/utils/tools'
 import settingState from '@/store/setting/state'
 import { downloadState } from '@/store/download'
@@ -76,15 +77,53 @@ const init = async(): Promise<void> => {
     })), ...failedTasks])
 
     setInitialized(true)
+    // eslint-disable-next-line require-atomic-updates
     isInited = true
   } catch (err) {
     console.error('[download init] Init failed:', err)
   }
 }
 
+/**
+ * 部分音源返回的音频格式与请求的音质不一致（例如请求 mp3、实际返回 m4a），
+ * 下载完成后通过文件头修正扩展名，避免后续导入列表时解析元数据失败
+ */
+const fixDownloadedFileExt = async(task: LX.Download.ListItem): Promise<LX.Download.ListItem> => {
+  const { filePath, fileName, ext } = task.metadata
+  const realExt = await getAudioFileExt(filePath)
+  if (!realExt || realExt == ext) return task
+
+  const dotIndex = fileName.lastIndexOf('.')
+  const baseName = dotIndex > -1 ? fileName.substring(0, dotIndex) : fileName
+  const dirPath = filePath.substring(0, filePath.lastIndexOf('/') + 1)
+  let newFileName = `${baseName}.${realExt}`
+  let newFilePath = `${dirPath}${newFileName}`
+
+  try {
+    // 目标文件名已存在时追加序号，避免覆盖已有文件
+    for (let i = 1; await existsFile(newFilePath); i++) {
+      newFileName = `${baseName} (${i}).${realExt}`
+      newFilePath = `${dirPath}${newFileName}`
+    }
+    await moveFile(filePath, newFilePath)
+  } catch (err: any) {
+    console.log('[download] Fix file ext failed:', err?.message ?? err)
+    return task
+  }
+
+  const metadata: LX.Download.ListItem['metadata'] = {
+    ...task.metadata,
+    ext: realExt,
+    fileName: newFileName,
+    filePath: newFilePath,
+  }
+  updateTask(task.id, { metadata })
+  return { ...task, metadata }
+}
+
 const isMusicInList = (musicInfo: LX.Music.MusicInfoOnline): boolean => {
-  return downloadState.tasks.some(t => t.metadata.musicInfo.id === musicInfo.id)
-    || downloadState.history.some(h => h.musicInfo.id === musicInfo.id && h.status === 'completed')
+  return downloadState.tasks.some(t => t.metadata.musicInfo.id === musicInfo.id) ||
+    downloadState.history.some(h => h.musicInfo.id === musicInfo.id && h.status === 'completed')
 }
 
 const addTaskWithDownload = async(musicInfo: LX.Music.MusicInfoOnline, quality?: LX.Quality): Promise<boolean> => {
@@ -95,7 +134,7 @@ const addTaskWithDownload = async(musicInfo: LX.Music.MusicInfoOnline, quality?:
 
   let downloadQuality: LX.Quality = '128k'
   try {
-    if (settingState && settingState.setting['download.quality']) {
+    if (settingState?.setting['download.quality']) {
       downloadQuality = settingState.setting['download.quality'] as LX.Quality
     }
     if (quality) {
@@ -208,8 +247,11 @@ const addTaskWithDownload = async(musicInfo: LX.Music.MusicInfoOnline, quality?:
               total: fileSize,
             })
 
-            const completedTask = downloadState.tasks.find(t => t.id === completedTaskId)
+            let completedTask = downloadState.tasks.find(t => t.id === completedTaskId)
             if (!completedTask) return
+
+            // 修正与实际音频格式不一致的扩展名，后续歌词、封面也使用修正后的路径
+            completedTask = await fixDownloadedFileExt(completedTask)
 
             // Save lyric
             try {
@@ -346,7 +388,7 @@ const deleteTask = async(taskId: string): Promise<void> => {
   }
 
   const historyItem = downloadState.history.find(h => h.id === taskId)
-  if (historyItem && historyItem.filePath) {
+  if (historyItem?.filePath) {
     try {
       await unlink(historyItem.filePath)
     } catch {
